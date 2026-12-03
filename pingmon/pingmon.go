@@ -224,7 +224,7 @@ func openDB(dbFile string) (*sql.DB, error) {
 }
 
 func configDir() string {
-	return filepath.Join(os.Getenv("HOME"), ".config", "pinger")
+	return filepath.Join("/home", os.Getenv("USER"), ".config", "pinger")
 }
 
 func rgb(col uint32) color.RGBA {
