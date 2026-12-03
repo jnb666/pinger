@@ -1,0 +1,15 @@
+[Unit]
+Description=Pinger Daemon
+After=syslog.target network.target
+
+[Service]
+User=john
+Group=john
+Type=simple
+ExecStart=/home/john/go/bin/pingerd
+TimeoutStopSec=20
+KillMode=process
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
