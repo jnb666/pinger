@@ -224,7 +224,15 @@ func openDB(dbFile string) (*sql.DB, error) {
 }
 
 func configDir() string {
-	return filepath.Join("/home", os.Getenv("USER"), ".config", "pinger")
+	var err error
+	dir := filepath.Join(os.Getenv("HOME"), ".config", "pinger")
+	if _, err = os.Stat(dir); os.IsNotExist(err) {
+		err = os.MkdirAll(dir, 0755)
+	}
+	if err != nil {
+		panic(err)
+	}
+	return dir
 }
 
 func rgb(col uint32) color.RGBA {
