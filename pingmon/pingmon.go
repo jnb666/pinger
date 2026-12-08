@@ -1,16 +1,18 @@
 package main
 
 import (
-	"database/sql"
+	"encoding/json"
 	"flag"
+	"fmt"
 	"image/color"
-	"os"
-	"path/filepath"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/Zyko0/go-sdl3/sdl"
 	"github.com/jnb666/pinger/gui"
-	_ "github.com/mattn/go-sqlite3"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -28,7 +30,8 @@ const (
 	MaxDuration  = 24 * time.Hour
 	MaxRTT       = 250.0
 	TickSize     = 4
-	PollDB       = time.Minute
+	PollInterval = time.Minute
+	HTTPTimeout  = 5 * time.Second
 )
 
 var (
@@ -41,30 +44,34 @@ var (
 	Red      = rgb(0xff0000)
 )
 
+// Stats is the JSON record returned by the pingerd /stats endpoint.
 type Stats struct {
-	time    time.Time
-	pktLoss float64
-	minRTT  float64
-	maxRTT  float64
-	avgRTT  float64
+	Time    time.Time `json:"time"`
+	PktLoss float64   `json:"pkt_loss"`
+	MinRTT  float64   `json:"min_rtt"`
+	MaxRTT  float64   `json:"max_rtt"`
+	AvgRTT  float64   `json:"avg_rtt"`
+}
+
+// Client fetches stats from the pingerd web service.
+type Client struct {
+	baseURL string
+	http    *http.Client
 }
 
 func main() {
-	dbFile := filepath.Join(configDir(), "stats.db")
-	flag.StringVar(&dbFile, "db", dbFile, "database file location")
+	host := flag.String("host", "pingmon", "pingerd web service host name or address")
+	port := flag.Int("port", 9876, "pingerd web service port")
 	verbose := flag.Bool("v", false, "enable verbose logging")
 	flag.Parse()
-	if flag.NArg() > 0 {
-		dbFile = flag.Arg(0)
-	}
 	if *verbose {
 		log.SetLevel(log.DebugLevel)
 	}
-	db, err := openDB(dbFile)
-	if err != nil {
-		panic(err)
+	client := &Client{
+		baseURL: "http://" + net.JoinHostPort(*host, fmt.Sprint(*port)),
+		http:    &http.Client{Timeout: HTTPTimeout},
 	}
-	defer db.Close()
+	log.Info("Using pingerd web service at ", client.baseURL)
 
 	g, err := gui.New("pingmon", WindowWidth, WindowHeight)
 	if err != nil {
@@ -86,7 +93,7 @@ func main() {
 		} else {
 			from = start.AddDate(0, 0, -1)
 		}
-		stats, start = updateStats(db, stats, start, from)
+		stats, start = updateStats(client, stats, start, from)
 	})
 
 	g.OnKey(sdl.K_RIGHT, func() {
@@ -96,13 +103,13 @@ func main() {
 				pollLatest = true
 				from = time.Now().Add(-MaxDuration)
 			}
-			stats, start = updateStats(db, stats, start, from)
+			stats, start = updateStats(client, stats, start, from)
 		}
 	})
 
 	for g.PollEvents() {
-		if pollLatest && time.Since(lastPoll) > PollDB {
-			stats, start = updateStats(db, stats, start, time.Now().Add(-MaxDuration))
+		if pollLatest && time.Since(lastPoll) > PollInterval {
+			stats, start = updateStats(client, stats, start, time.Now().Add(-MaxDuration))
 			lastPoll = time.Now()
 		}
 		g.SetColor(Black)
@@ -112,10 +119,12 @@ func main() {
 	}
 }
 
-func updateStats(db *sql.DB, prevStats []Stats, prevStart, start time.Time) ([]Stats, time.Time) {
-	stats, err := getStats(db, start)
+func updateStats(c *Client, prevStats []Stats, prevStart, start time.Time) ([]Stats, time.Time) {
+	stats, err := c.getStats(start)
 	if err != nil {
-		log.Fatal(err)
+		// server may be temporarily unavailable - keep showing previous data and retry on next poll
+		log.Error(err)
+		return prevStats, prevStart
 	}
 	if len(stats) == 0 {
 		return prevStats, prevStart
@@ -123,27 +132,30 @@ func updateStats(db *sql.DB, prevStats []Stats, prevStart, start time.Time) ([]S
 	return stats, start
 }
 
-func getStats(db *sql.DB, start time.Time) (stats []Stats, err error) {
+func (c *Client) getStats(start time.Time) ([]Stats, error) {
 	log.Debug("get stats since ", start.Format(time.DateTime))
-	rows, err := db.Query(
-		`SELECT time, pkt_loss, min_rtt, max_rtt, avg_rtt FROM stats 
-			WHERE datetime(time) >= ? AND datetime(time) <= ?`,
-		start.In(time.UTC).Format(time.DateTime),
-		start.Add(MaxDuration).In(time.UTC).Format(time.DateTime),
-	)
+	query := url.Values{
+		"start": {start.Format(time.RFC3339)},
+		"end":   {start.Add(MaxDuration).Format(time.RFC3339)},
+	}
+	resp, err := c.http.Get(c.baseURL + "/stats?" + query.Encode())
 	if err != nil {
 		return nil, err
 	}
-	for rows.Next() {
-		var s Stats
-		if err = rows.Scan(&s.time, &s.pktLoss, &s.minRTT, &s.maxRTT, &s.avgRTT); err != nil {
-			return nil, err
-		}
-		log.Debugf("%s loss=%.0f%% rtt=%.1f/%.1f/%.1fms\n",
-			s.time.Format(time.TimeOnly), s.pktLoss, s.minRTT, s.maxRTT, s.avgRTT)
-		stats = append(stats, s)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, fmt.Errorf("get stats: %s: %s", resp.Status, msg)
 	}
-	return stats, rows.Err()
+	var stats []Stats
+	if err := json.NewDecoder(resp.Body).Decode(&stats); err != nil {
+		return nil, fmt.Errorf("get stats: %w", err)
+	}
+	for _, s := range stats {
+		log.Debugf("%s loss=%.0f%% rtt=%.1f/%.1f/%.1fms",
+			s.Time.Local().Format(time.TimeOnly), s.PktLoss, s.MinRTT, s.MaxRTT, s.AvgRTT)
+	}
+	return stats, nil
 }
 
 func draw(g *gui.GUI, stats []Stats, start time.Time) {
@@ -186,20 +198,20 @@ func draw(g *gui.GUI, stats []Stats, start time.Time) {
 	}
 	// draw max,avg,min rtt ascending from base
 	g.SetColor(Yellow)
-	drawBars(g, stats, start, false, func(s Stats) float64 { return s.maxRTT / MaxRTT })
+	drawBars(g, stats, start, false, func(s Stats) float64 { return s.MaxRTT / MaxRTT })
 	g.SetColor(Blue)
-	drawBars(g, stats, start, false, func(s Stats) float64 { return s.avgRTT / MaxRTT })
+	drawBars(g, stats, start, false, func(s Stats) float64 { return s.AvgRTT / MaxRTT })
 	g.SetColor(Green)
-	drawBars(g, stats, start, false, func(s Stats) float64 { return s.minRTT / MaxRTT })
+	drawBars(g, stats, start, false, func(s Stats) float64 { return s.MinRTT / MaxRTT })
 	// draw packet loss descending from top
 	g.SetColor(Red)
-	drawBars(g, stats, start, true, func(s Stats) float64 { return s.pktLoss / 100 })
+	drawBars(g, stats, start, true, func(s Stats) float64 { return s.PktLoss / 100 })
 }
 
 func drawBars(g *gui.GUI, stats []Stats, start time.Time, fromTop bool, value func(s Stats) float64) {
 	w := float32(max(BarSize, 1))
 	for _, s := range stats {
-		x := HBorder + BarSize*float32(s.time.Sub(start))/float32(BarDuration)
+		x := HBorder + BarSize*float32(s.Time.Sub(start))/float32(BarDuration)
 		h := PlotHeight * float32(min(value(s), 1))
 		if fromTop {
 			g.FillRect(x, VBorder, w, h)
@@ -207,32 +219,6 @@ func drawBars(g *gui.GUI, stats []Stats, start time.Time, fromTop bool, value fu
 			g.FillRect(x, VBorder+PlotHeight-h, w, h)
 		}
 	}
-}
-
-func openDB(dbFile string) (*sql.DB, error) {
-	log.Info("Open database: ", dbFile)
-	db, err := sql.Open("sqlite3", dbFile)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	err = db.Ping()
-	if err != nil {
-		return nil, err
-	}
-	return db, err
-}
-
-func configDir() string {
-	var err error
-	dir := filepath.Join(os.Getenv("HOME"), ".config", "pinger")
-	if _, err = os.Stat(dir); os.IsNotExist(err) {
-		err = os.MkdirAll(dir, 0755)
-	}
-	if err != nil {
-		panic(err)
-	}
-	return dir
 }
 
 func rgb(col uint32) color.RGBA {
